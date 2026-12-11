@@ -24,7 +24,7 @@ from tqdm import tqdm
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from configs import VA_CONFIGS
-from wan_va.stage_condition import STACK_STAGE_TEXTS, encode_stage_texts
+from wan_va.stage_condition import LEGACY_STACK_STAGE_TEXTS, encode_stage_texts
 from distributed.fsdp import shard_model
 from distributed.util import _configure_model, _materialize_dtensor, init_distributed
 from torch.distributed.tensor import DTensor, distribute_tensor
@@ -101,6 +101,7 @@ class VA_Server:
             **transformer_load_kwargs,
         )
         lora_adapter = getattr(job_config, "lora_adapter", None)
+        adapter_config = {}
         if lora_adapter:
             # The adapter must be injected before FSDP shards the transformer,
             # otherwise its LoRA parameters would not be part of the model's
@@ -114,13 +115,19 @@ class VA_Server:
                 adapter_config["alpha"],
                 adapter_config["target_modules"],
             )
-        self.stage_enabled = getattr(job_config, "enable_stage_condition", False)
+        requested_stage = getattr(job_config, "enable_stage_condition", None)
+        self.stage_enabled = (
+            bool(adapter_config.get("stage_condition")) if requested_stage is None else requested_stage)
         self.stage_vectors = None
+        self.stage_text_vectors = {}
+        self.isolated_stage_vae = self.stage_enabled and self.transformer.config.get("isolated_stage_vae", False)
         if self.stage_enabled:
             if not hasattr(self.transformer, "stage_gate"):
                 raise ValueError("--enable-stage-condition requires a stage-trained transformer")
-            self.stage_vectors = encode_stage_texts(
-                self.tokenizer, self.text_encoder.eval(), STACK_STAGE_TEXTS).to(self.device)
+            self.text_encoder.eval()
+            if not self.isolated_stage_vae:
+                self.stage_vectors = encode_stage_texts(
+                    self.tokenizer, self.text_encoder, LEGACY_STACK_STAGE_TEXTS).to(self.device)
 
         shard_fn = shard_model
         self.transformer = _configure_model(model=self.transformer,
@@ -358,15 +365,64 @@ class VA_Server:
         buf = io.BytesIO(data)
         return np.array(Image.open(buf))
     
-    def _set_stage_input(self, video_input, stage_id):
-        if stage_id is None:
+    @staticmethod
+    def _stage_request(obs):
+        text = obs.get("stage_text")
+        if text is not None:
+            if not isinstance(text, str) or not text.strip() or len(text) > 512:
+                raise ValueError("stage_text must be a non-empty string of up to 512 characters")
+            return text.strip()
+        return obs.get("stage_id")
+
+    @staticmethod
+    def _stage_key(obs, stage):
+        key = obs.get("stage_key")
+        if key is None:
+            return stage
+        if not isinstance(stage, str) or not isinstance(key, str) or not key.strip():
+            raise ValueError("stage_key requires a non-empty phase name and stage_text")
+        return key
+
+    def _set_stage_input(self, video_input, stage):
+        if stage is None:
             return
         if not self.stage_enabled:
             raise ValueError("Stage requests require --enable-stage-condition")
-        if type(stage_id) is not int or not 0 <= stage_id < len(STACK_STAGE_TEXTS):
-            raise ValueError(f"Unknown RobotWin stacking stage: {stage_id}")
+        if isinstance(stage, str):
+            if stage not in self.stage_text_vectors:
+                if len(self.stage_text_vectors) >= 256:
+                    self.stage_text_vectors.clear()
+                self.stage_text_vectors[stage] = encode_stage_texts(
+                    self.tokenizer, self.text_encoder, [stage])[0].to(self.device)
+            vector = self.stage_text_vectors[stage]
+        elif type(stage) is int and not self.isolated_stage_vae and 0 <= stage < len(LEGACY_STACK_STAGE_TEXTS):
+            # Legacy adapters used the original four stage IDs.
+            vector = self.stage_vectors[stage]
+        else:
+            raise ValueError("Graph-conditioned checkpoints require stage_text")
         frames = video_input["noisy_latents"].shape[2]
-        video_input["stage_emb"] = self.stage_vectors[stage_id][None, None].expand(1, frames, -1)
+        video_input["stage_emb"] = vector[None, None].expand(1, frames, -1)
+
+    @torch.no_grad()
+    def _start_stage(self, obs, stage):
+        key = self._stage_key(obs, stage)
+        if not self.isolated_stage_vae or key == self.current_graph_stage:
+            return
+        if self.frame_st_id:
+            self.transformer.clear_pred_cache(self.cache_name)
+            # Seed both streaming encoders from the actual first RGB observation
+            # of the new stage, while keeping the Transformer KV history.
+            self._ensure_vae_runtime_state()
+            latent = self._encode_obs(obs)
+            if latent.shape[2] != 1:
+                raise ValueError("A graph stage must start from one RGB observation")
+            video = self._prepare_latent_input(
+                latent, None, frame_st_id=self.frame_st_id)["latent_res_lst"]
+            self._set_stage_input(video, stage)
+            self.transformer(self._repeat_input_for_cfg(video), update_cache=2,
+                             cache_name=self.cache_name, action_mode=False)
+            self.frame_st_id += 1
+        self.current_graph_stage = key
 
     def _repeat_input_for_cfg(self, input_dict):
         if self.use_cfg:
@@ -596,6 +652,7 @@ class VA_Server:
         self.use_cfg = self._cfg_runtime_enabled()
         #### Reset all parameters
         self.frame_st_id = 0
+        self.current_graph_stage = None
         self.init_latent = None
         #### clean vae and transformer cache
         self.transformer.clear_cache(self.cache_name)
@@ -1066,7 +1123,7 @@ class VA_Server:
                     None,
                     frame_st_id=frame_st_id)
 
-                self._set_stage_input(input_dict['latent_res_lst'], obs.get("stage_id"))
+                self._set_stage_input(input_dict['latent_res_lst'], self._stage_request(obs))
                 video_noise_pred = self.transformer(
                     self._repeat_input_for_cfg(input_dict['latent_res_lst']),
                     update_cache=1 if last_step else 0,
@@ -2293,17 +2350,29 @@ class VA_Server:
         return actions, latents
 
     def _compute_kv_cache(self, obs):
+        stage = self._stage_request(obs)
+        if self.isolated_stage_vae and self._stage_key(obs, stage) != self.current_graph_stage:
+            raise ValueError("Commit the executed observations using their original stage_text")
         ### optional async save obs for debug
         self.transformer.clear_pred_cache(self.cache_name)
         # save_async(obs['obs'], os.path.join(self.exp_save_root, f'obs_data_{self.frame_st_id}.pt'))
-        latent_model_input = self._encode_obs(obs)
+        if self.isolated_stage_vae and stage is not None:
+            images = obs["obs"]
+            if not isinstance(images, list) or not images or len(images) % 4:
+                raise ValueError("Stage KV commits need four RGB observations per action cell")
+            latent_model_input = torch.cat([
+                self._encode_obs({"obs": images[i:i + 4]})
+                for i in range(0, len(images), 4)
+            ], dim=2)
+        else:
+            latent_model_input = self._encode_obs(obs)
         if self.frame_st_id == 0:
             latent_model_input = torch.cat(
                 [self.init_latent, latent_model_input],
                 dim=2) if latent_model_input is not None else self.init_latent
 
         action_model_input = self.preprocess_action(obs['state'])
-        self._commit_kv_cache(latent_model_input, action_model_input, obs.get("stage_id"))
+        self._commit_kv_cache(latent_model_input, action_model_input, stage)
         # float32 exactly represents bfloat16 values and is supported by the
         # websocket numpy codec. This is the actual latent sequence committed
         # to Transformer KV, including init_latent for the first chunk.
@@ -2315,7 +2384,7 @@ class VA_Server:
         latent_model_input = torch.as_tensor(
             obs["committed_latent"], device=self.device, dtype=self.dtype)
         action_model_input = self.preprocess_action(obs["state"])
-        self._commit_kv_cache(latent_model_input, action_model_input, obs.get("stage_id"))
+        self._commit_kv_cache(latent_model_input, action_model_input, self._stage_request(obs))
 
     def _warmup_vae_cache(self, obs):
         """Advance only the streaming VAE state from real RGB observations."""
@@ -2919,6 +2988,7 @@ class VA_Server:
         else:
             logger.info(f"################# Infer One Chunk #################")
             self._ensure_policy_prompt_embeds(prompt)
+            self._start_stage(obs, self._stage_request(obs))
             return_hidden_features = obs.get('return_hidden_features', False) or obs.get('collect_hidden_features', False)
             try:
                 action, latents, decoded_video, hidden_states = self._infer(
@@ -3227,7 +3297,8 @@ def main():
             "individual inference requests can select guidance_scale > 1."
         ),
     )
-    parser.add_argument("--enable-stage-condition", action="store_true")
+    parser.add_argument("--enable-stage-condition", action=argparse.BooleanOptionalAction,
+                        default=None, help="Defaults to the LoRA adapter's stage_condition metadata")
     parser.add_argument("--model-root", help="Model directory containing VAE, tokenizer and UMT5")
     parser.add_argument("--transformer-path", help="Override the transformer weights directory")
     args = parser.parse_args()

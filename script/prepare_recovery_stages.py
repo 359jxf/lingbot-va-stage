@@ -1,60 +1,75 @@
-"""Build a stage sidecar for converted stack_blocks_two recovery episodes."""
-
+"""Encode graph-defined recovery stages from converted LeRobot RGB videos."""
 import argparse
 import json
-from itertools import groupby
 from pathlib import Path
+import subprocess
 
-import h5py
+import numpy as np
+import pyarrow.parquet as pq
+import torch
 
-from wan_va.stage_condition import (
-    STACK_STAGE_COMPLETION,
-    STACK_STAGE_TEXTS,
-    encode_stage_texts,
-)
+from wan_va.configs import VA_CONFIGS
+from wan_va.modules.utils import load_text_encoder, load_tokenizer, load_vae
+from wan_va.stage_condition import encode_stage_texts
+
+RGB_STRIDE = 4
+RGB_PER_LATENT = 4
+ACTIONS_PER_LATENT = RGB_STRIDE * RGB_PER_LATENT
 
 
-def composed_stages(trajectory):
-    metadata = json.loads((trajectory / "metadata.json").read_text())
-    demo = Path(metadata["source_demo"])
-    anchor_file = demo.parent.parent / "meta" / "phase_entry_anchors.json"
-    anchors = json.loads(anchor_file.read_text())["anchors"]
-    templates = ["approach", "grasp", "move", "place"] * 2
-    if [anchor["template"] for anchor in anchors] != templates:
-        raise ValueError(f"Unexpected stacking phases in {anchor_file}")
+def read_frames(path, indices, size):
+    height, width = size
+    frame_bytes = height * width * 3
+    command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "2",
+               "-i", str(path), "-vf", f"scale={width}:{height}:flags=bilinear",
+               "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        current = 0
+        try:
+            for index in indices:
+                while current <= index:
+                    frame = process.stdout.read(frame_bytes)
+                    if len(frame) != frame_bytes:
+                        raise ValueError(f"{path} ended before frame {index}")
+                    current += 1
+                yield np.frombuffer(frame, dtype=np.uint8).reshape(height, width, 3)
+        finally:
+            process.stdout.close()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
 
-    nominal_path = demo
-    with h5py.File(nominal_path) as source:
-        nominal_length = len(source["joint_action/left_arm"])
 
-    # Use actual splice coordinates, including a shared anchor when two
-    # replacements touch. The inserted recording inherits its task phase.
-    phases = {anchor["phase"]: i // 2 for i, anchor in enumerate(anchors)}
-    starts = [0, *[anchors[i]["anchor"]["record_index"] for i in (2, 4, 6)]]
-    if starts != sorted(set(starts)) or starts[-1] >= nominal_length:
-        raise ValueError(f"Invalid phase anchors in {anchor_file}: {starts}")
-    nominal = [stage for stage, (start, end) in enumerate(
-        zip(starts, starts[1:] + [nominal_length])) for _ in range(start, end)]
-    stages, inserted = [], []
-    cursor = 0
-    for clip in metadata["insertions"]:
-        start, end = clip["source_interval"]
-        length = clip["inserted_length"]
-        if start < cursor - 1 or not 0 <= start <= end < nominal_length or length <= 0:
-            raise ValueError(f"Invalid splice in {trajectory}: {clip}")
-        stages.extend(nominal[cursor:start])
-        inserted.extend([False] * max(0, start - cursor))
-        stages.extend([phases[clip["recording_phase"]]] * length)
-        inserted.extend([True] * length)
-        cursor = end + 1
-    stages.extend(nominal[cursor:])
-    inserted.extend([False] * (nominal_length - cursor))
+def stage_indices(start, end):
+    """Select an initial RGB observation and four samples per action cell."""
+    cells = (end - start + ACTIONS_PER_LATENT - 1) // ACTIONS_PER_LATENT
+    return [min(start + i * RGB_STRIDE, end - 1) for i in range(1 + cells * RGB_PER_LATENT)]
 
-    with h5py.File(trajectory / metadata["native_artifacts"][0]) as source:
-        actual_inserted = [label != "nominal" for label in source["segment_detail"].asstr()[:]]
-    if actual_inserted != inserted or len(stages) != metadata["output_length"]:
-        raise ValueError(f"Splices do not match the actual composition: {trajectory}")
-    return stages
+
+@torch.inference_mode()
+def encode_camera(vae, video, segments, size, device):
+    indices = [stage_indices(seg["start_frame"], seg["end_frame"]) for seg in segments]
+    unique = sorted({i for group in indices for i in group})
+    frames = dict(zip(unique, read_frames(video, unique, size)))
+    mean = torch.as_tensor(vae.config.latents_mean, device=device).view(1, -1, 1, 1, 1)
+    std = torch.as_tensor(vae.config.latents_std, device=device).view(1, -1, 1, 1, 1)
+    output = []
+    for group in indices:
+        pixels = torch.from_numpy(np.stack([frames[i] for i in group])).permute(0, 3, 1, 2)
+        pixels = pixels.permute(1, 0, 2, 3).unsqueeze(0).to(device, dtype=vae.dtype)
+        pixels = pixels.div_(127.5).sub_(1)
+        vae.clear_cache()
+        latent = vae.encode(pixels).latent_dist.mean
+        if latent.shape[2] != 1 + (len(group) - 1) // RGB_PER_LATENT:
+            raise ValueError(f"Unexpected VAE time dimension for {video}: {latent.shape}")
+        output.append(((latent.float() - mean) / std)[0].to("cpu", dtype=torch.bfloat16))
+    return output
+
+
+def atomic_save(value, path):
+    temp = path.with_suffix(".tmp")
+    torch.save(value, temp)
+    temp.replace(path)
 
 
 def main():
@@ -62,41 +77,62 @@ def main():
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--model-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--config-name", default="robotwin")
+    parser.add_argument("--limit-episodes", type=int, default=None, help="Encode a subset for a smoke run")
     args = parser.parse_args()
-    episodes = {}
-    for line in (args.dataset / "meta/episodes.jsonl").read_text().splitlines():
-        episode = json.loads(line)
-        actions = episode["action_config"]
-        if len(actions) != 1 or actions[0]["start_frame"] != 0:
-            raise ValueError("Expected one full-trajectory action_config per episode")
-        stages = composed_stages(Path(actions[0]["source_trajectory"]))
-        if len(stages) != episode["length"] or len(stages) != actions[0]["end_frame"]:
-            raise ValueError(f"Episode length mismatch: {episode['episode_index']}")
-        start = 0
-        segments = []
-        for stage, frames in groupby(stages):
-            end = start + sum(1 for _ in frames)
-            segments.append(dict(start_frame=start, end_frame=end, stage_id=stage,
-                                 stage_text=STACK_STAGE_TEXTS[stage],
-                                 completion=STACK_STAGE_COMPLETION[stage]))
-            start = end
-        episodes[episode["episode_index"]] = {"stage_config": segments}
+    config = VA_CONFIGS[args.config_name]
+    if config.env_type != "robotwin_tshape" or config.action_per_frame != ACTIONS_PER_LATENT:
+        raise ValueError("This RGB/action layout currently supports RobotWin 16-step cells")
+    info = json.loads((args.dataset / "meta/info.json").read_text())
+    episodes = [json.loads(line) for line in (args.dataset / "meta/episodes.jsonl").read_text().splitlines()]
+    episodes = episodes[:args.limit_episodes]
+    if not episodes or any(not episode.get("stage_config") for episode in episodes):
+        raise ValueError("Run the LeRobot converter with --backfill-stages before encoding recovery")
+    stage_texts = sorted({seg["stage_text"] for episode in episodes for seg in episode["stage_config"]})
+    text_ids = {text: idx for idx, text in enumerate(stage_texts)}
+    tokenizer = load_tokenizer(args.model_root / "tokenizer")
+    encoder = load_text_encoder(args.model_root / "text_encoder", torch.bfloat16, "cpu").eval()
+    vectors = encode_stage_texts(tokenizer, encoder, stage_texts).cpu()
+    del encoder
+    vae = load_vae(args.model_root / "vae", torch.bfloat16, args.device).eval()
 
-    import torch
-    from transformers import T5TokenizerFast, UMT5EncoderModel
-
-    tokenizer = T5TokenizerFast.from_pretrained(args.model_root / "tokenizer")
-    encoder = UMT5EncoderModel.from_pretrained(
-        args.model_root / "text_encoder", torch_dtype=torch.bfloat16,
-        low_cpu_mem_usage=True).eval().to(args.device)
-    vectors = encode_stage_texts(tokenizer, encoder, STACK_STAGE_TEXTS).cpu()
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    tmp = args.output.with_suffix(".tmp")
-    torch.save({"episodes": episodes, "stage_texts": STACK_STAGE_TEXTS,
-                "embeddings": vectors, "dataset": str(args.dataset.resolve())}, tmp)
-    tmp.replace(args.output)
-    print(f"Saved stages for {len(episodes)} recovery episodes to {args.output}")
+    artifact_root = args.output.with_suffix(".latents")
+    artifact_root.mkdir(exist_ok=True)
+    index = {}
+    for episode in episodes:
+        ep = episode["episode_index"]
+        segments = episode["stage_config"]
+        artifact = artifact_root / f"episode_{ep:06d}.pt"
+        if artifact.exists():
+            saved = torch.load(artifact, map_location="cpu", weights_only=True)
+            if saved["segments"] != segments:
+                raise ValueError(f"Phase definition changed. Use a new output path for {artifact}")
+        else:
+            cameras = []
+            for i, camera in enumerate(config.obs_cam_keys):
+                path = args.dataset / info["video_path"].format(
+                    episode_chunk=ep // info["chunks_size"], episode_index=ep, video_key=camera)
+                scale = 2 if i else 1
+                size = (config.height // scale, config.width // scale)
+                cameras.append(encode_camera(vae, path, segments, size, args.device))
+            latents = [torch.cat((torch.cat((left, right), dim=-1), head), dim=-2)
+                       for head, left, right in zip(*cameras)]
+            action_path = args.dataset / info["data_path"].format(
+                episode_chunk=ep // info["chunks_size"], episode_index=ep)
+            raw = torch.tensor(pq.read_table(action_path, columns=["action"])["action"].to_pylist())
+            if len(raw) != episode["length"]:
+                raise ValueError(f"Parquet length does not match episode {ep}")
+            actions = [raw[s["start_frame"]:s["end_frame"]].clone() for s in segments]
+            atomic_save({"segments": segments, "latents": latents, "actions": actions}, artifact)
+        index[ep] = {"stage_config": segments,
+                     "text_ids": [text_ids[s["stage_text"]] for s in segments]}
+        print(f"Encoded episode {ep}: {len(segments)} independent VAE segments", flush=True)
+
+    atomic_save({"episodes": index, "stage_texts": stage_texts, "embeddings": vectors,
+                 "dataset": str(args.dataset.resolve()), "isolated_vae": True}, args.output)
+    print(f"Saved {len(episodes)} episodes to {args.output}", flush=True)
 
 
 if __name__ == "__main__":

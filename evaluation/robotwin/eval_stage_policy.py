@@ -1,12 +1,15 @@
 """Evaluate a stage-conditioned LingBot-VA policy on RobotWin stacking."""
 
 import argparse
+from contextlib import nullcontext
 import json
 import logging
 import os
 from pathlib import Path
 import sys
 
+import cv2
+import imageio.v2 as imageio
 import numpy as np
 from scipy.spatial.transform import Rotation
 import yaml
@@ -14,7 +17,7 @@ import yaml
 PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT))
 
-from evaluation.robotwin.stack_stage import StackStageOracle
+from evaluation.robotwin.stack_stage import GraphStackStageOracle, StackStageOracle
 from evaluation.robotwin.websocket_client_policy import WebsocketClientPolicy
 
 
@@ -59,6 +62,18 @@ def policy_obs(raw):
     return {key: raw["observation"][camera]["rgb"] for key, camera in CAMERAS.items()}
 
 
+def video_frame(observation):
+    head, left, right = (observation[key] for key in CAMERAS)
+    # Put the two wrist views to the right of the head view.
+    height, width = head.shape[:2]
+    half_size = (width // 2, height // 2)
+    wrists = np.concatenate([
+        cv2.resize(view, half_size, interpolation=cv2.INTER_AREA)
+        for view in (left, right)
+    ], axis=0)
+    return np.concatenate([head[:wrists.shape[0]], wrists], axis=1)
+
+
 def to_absolute_action(relative, initial_ee):
     absolute = relative.copy()
     for start in (0, 8):
@@ -73,8 +88,8 @@ def finished(env):
     return env.eval_success or env.take_action_cnt >= env.step_lim
 
 
-def rollout(env, policy, seed, prompt, use_stage):
-    oracle = StackStageOracle(env)
+def rollout(env, policy, seed, prompt, use_stage, video=None, phases=None):
+    oracle = GraphStackStageOracle(env, phases) if phases else StackStageOracle(env)
     initial_obs = env.get_obs()
     endpose = initial_obs["endpose"]
     initial_ee = np.concatenate([
@@ -82,13 +97,22 @@ def rollout(env, policy, seed, prompt, use_stage):
         endpose["right_endpose"], [endpose["right_gripper"]],
     ])
     current = policy_obs(initial_obs)
+    if video is not None:
+        video.append_data(video_frame(current))
     policy.infer({"reset": True, "prompt": prompt})
     stages = []
     first = True
 
     while not finished(env):
-        stage = oracle.stage_id()
-        condition = {"stage_id": stage} if use_stage else {}
+        if phases:
+            phase = oracle.stage()
+            stage = phase["stage_id"]
+            condition = {"stage_text": phase["stage_text"], "stage_key": phase["name"]}
+        else:
+            stage = oracle.stage_id()
+            condition = {"stage_id": stage}
+        if not use_stage:
+            condition = {}
         print(f"[stage][seed={seed}][chunk={len(stages)}] stage_id={stage}", flush=True)
         stages.append(stage)
         response = policy.infer({
@@ -108,11 +132,15 @@ def rollout(env, policy, seed, prompt, use_stage):
                 env.take_action(to_absolute_action(executed[:, frame, step], initial_ee),
                                 action_type="ee")
                 oracle.observe_action()
-                if finished(env):
-                    break
-                if (step + 1) % (ACTIONS_PER_LATENT // OBS_PER_LATENT) == 0:
+                terminal = finished(env)
+                if (step + 1) % (ACTIONS_PER_LATENT // OBS_PER_LATENT) == 0 or (terminal and video is not None):
                     current = policy_obs(env.get_obs())
-                    observations.append(current)
+                    if video is not None:
+                        video.append_data(video_frame(current))
+                    if not terminal:
+                        observations.append(current)
+                if terminal:
+                    break
             if finished(env):
                 break
 
@@ -126,7 +154,8 @@ def rollout(env, policy, seed, prompt, use_stage):
 
     return {
         "seed": seed, "success": bool(env.eval_success), "stage_ids": stages,
-        "steps": env.take_action_cnt, "final_stage_id": oracle.stage_id(),
+        "steps": env.take_action_cnt,
+        "final_stage_id": oracle.stage()["stage_id"] if phases else oracle.stage_id(),
         "red_lifted": oracle.red_lifted, "red_placed": oracle.red_placed,
         "green_contact_before_red_placed": oracle.green_contact_before_red_placed,
     }
@@ -141,12 +170,20 @@ def main():
     parser.add_argument("--seed", type=int, default=10000, help="First RobotWin scene seed")
     parser.add_argument("--episodes", type=int, default=20)
     parser.add_argument("--prompt", default=PROMPT)
+    parser.add_argument("--stage-metadata", type=Path,
+                        help="LeRobot meta/episodes.jsonl containing task graph stages")
     parser.add_argument("--stage", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--video", action=argparse.BooleanOptionalAction, default=True,
+                        help="Save an MP4 of the observed cameras for each episode")
     parser.add_argument("--save-root", type=Path, required=True)
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be positive")
 
+    phases = None
+    if args.stage_metadata is not None:
+        with args.stage_metadata.open(encoding="utf-8") as handle:
+            phases = json.loads(next(line for line in handle if line.strip()))["stage_definitions"]
     os.environ.setdefault("SAPIEN_RT_DENOISER", "none")
     robowin_root = args.robowin_root.resolve()
     save_root = args.save_root.resolve()
@@ -158,6 +195,9 @@ def main():
 
     config = robotwin_config(Path(CONFIGS_PATH), args.task_config)
     save_root.mkdir(parents=True, exist_ok=True)
+    video_root = save_root / "videos"
+    if args.video:
+        video_root.mkdir(exist_ok=True)
     logging.basicConfig(level=logging.INFO)
     policy = WebsocketClientPolicy(host=args.host, port=args.port, role="policy")
 
@@ -167,7 +207,12 @@ def main():
         try:
             env.setup_demo(now_ep_num=len(results), seed=seed, is_test=True, **config)
             env.set_instruction(instruction=args.prompt)
-            result = rollout(env, policy, seed, args.prompt, args.stage)
+            video_path = video_root / f"episode_{seed}.mp4"
+            recorder = imageio.get_writer(video_path, fps=15, macro_block_size=2) if args.video else nullcontext()
+            with recorder as video:
+                result = rollout(env, policy, seed, args.prompt, args.stage, video=video, phases=phases)
+            if args.video:
+                result["video"] = str(video_path.relative_to(save_root))
         except UnStableError:
             logging.warning("Skipping unstable RobotWin scene %d", seed)
             continue

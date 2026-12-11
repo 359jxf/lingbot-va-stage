@@ -142,6 +142,8 @@ class LoRARecoveryTrainer(full_train.Trainer):
                     "base_transformer_path": self.config.lora_base_transformer_path,
                     "training_step": self.step,
                     "stage_condition": bool(self.config.recovery_stage_cache),
+                    "stage_projection": bool(self.transformer.config.get("stage_projection")),
+                    "isolated_stage_vae": bool(self.transformer.config.get("isolated_stage_vae")),
                 }
                 with open(checkpoint_dir / "adapter_config.json", "w", encoding="utf-8") as handle:
                     json.dump(adapter_config, handle, indent=2, ensure_ascii=False)

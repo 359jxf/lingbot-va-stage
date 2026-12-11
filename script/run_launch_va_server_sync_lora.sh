@@ -9,15 +9,19 @@ MASTER_PORT=${MASTER_PORT:-"29503"}
 PORT=${PORT:-"1107"}
 LOG_RANK=${LOG_RANK:-"0"}
 TORCHFT_LIGHTHOUSE=${TORCHFT_LIGHTHOUSE:-"http://localhost:29510"}
-CONFIG_NAME=${CONFIG_NAME:-"robotwin"}
+CONFIG_NAME=${CONFIG_NAME:-"robotwin_infer"}
 SAVE_ROOT=${SAVE_ROOT:-"./visualization/"}
 SERVER_MODULE=${SERVER_MODULE:-"wan_va.wan_va_server"}
 LORA_ADAPTER=${LORA_ADAPTER:-"/home/jiaxin/src/lingbot-va/visualization/robotwin_demo_lora_pretrain_bigrank/checkpoints/checkpoint_step_10000"}
 
-overrides=""
-if [ $# -ne 0 ]; then
-    overrides="$*"
+extra_args=()
+if [ "${ENABLE_STAGE_CONDITION:-0}" = "1" ]; then
+    extra_args+=(--enable-stage-condition)
 fi
+if [ -n "${MODEL_ROOT:-}" ]; then
+    extra_args+=(--model-root "$MODEL_ROOT")
+fi
+extra_args+=("$@")
 
 ## node setting
 num_gpu=${NGPU}
@@ -41,4 +45,4 @@ python -m torch.distributed.run \
     --local-ranks-filter=${log_rank} \
     --master_port ${master_port} \
     --tee 3 \
-    -m ${server_module} --config-name ${config_name} --port ${PORT} --save_root ${save_root} --lora-adapter ${lora_adapter} --enable-request-cfg $overrides
+    -m ${server_module} --config-name ${config_name} --port ${PORT} --save_root ${save_root} --lora-adapter "${lora_adapter}" --enable-request-cfg "${extra_args[@]}"

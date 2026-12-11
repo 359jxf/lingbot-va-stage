@@ -299,10 +299,7 @@ class LatentLeRobotDataset(LeRobotDataset):
         act_shift = int(latent_frame_ids[0] - local_start_frame)
         frame_stride = latent_frame_ids[1] - latent_frame_ids[0]
         action = action[act_shift:]
-        if self.config.env_type == 'robotwin_tshape': ## TODO support get_relative_pose for other dataset, currently only support robotwin 
-            left_action = get_relative_pose(action[:, :7])
-            right_action = get_relative_pose(action[:, 8:15])
-            action = np.concatenate([left_action, action[:, 7:8], right_action, action[:, 15:16]], axis=1)
+        action = self._relative_action(action)
         action = np.pad(action, pad_width=((frame_stride * 4, 0), (0, 0)), mode='constant', constant_values=0)
 
         latent_frame_num = (len(latent_frame_ids) - 1) // 4 + 1
@@ -313,6 +310,16 @@ class LatentLeRobotDataset(LeRobotDataset):
         assert action.shape[0] == required_action_num
 
 
+        return self._normalize_actions(action, action_mask, latent_frame_num)
+
+    def _relative_action(self, action):
+        if self.config.env_type != "robotwin_tshape":
+            return np.asarray(action)
+        left = get_relative_pose(action[:, :7])
+        right = get_relative_pose(action[:, 8:15])
+        return np.concatenate([left, action[:, 7:8], right, action[:, 15:16]], axis=1)
+
+    def _normalize_actions(self, action, action_mask, latent_frame_num):
         action_paded = np.pad(action, ((0, 0), (0, 1)), mode='constant', constant_values=0)
         action_mask_padded = np.pad(action_mask, ((0, 0), (0, 1)), mode='constant', constant_values=0)
 

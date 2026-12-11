@@ -51,3 +51,61 @@ class StackStageOracle:
         self.red_lifted |= bool(red_lifted)
         self.red_placed |= bool(red_placed)
         self.green_lifted |= bool(green_lifted and red_placed)
+
+
+class GraphStackStageOracle(StackStageOracle):
+    """Resolve graph-defined phases with live predicates for RobotWin stacking."""
+
+    def __init__(self, env, phases):
+        super().__init__(env)
+        objects = list(dict.fromkeys(phase["entities"].get("object") for phase in phases))
+        if len(objects) != 2 or None in objects:
+            raise ValueError("Stacking graph must identify two target objects")
+        self.actor_indices = {name: i for i, name in enumerate(objects)}
+        self.phases = phases
+        self.arms = ["left" if actor.get_pose().p[0] < 0 else "right"
+                     for actor in (env.block1, env.block2)]
+        self.approached = [False, False]
+        self.held = [False, False]
+        self.arrived = [False, False]
+        known = set()
+        for phase in phases:
+            if not set(phase["depends_on"]).issubset(known):
+                raise ValueError(f"Phase order does not satisfy graph dependencies: {phase['name']}")
+            known.add(phase["name"])
+
+    def stage(self):
+        _, red_placed, _, _ = self._state()
+        env = self.env
+        contacts = env.scene.get_contacts()
+        finished = set()
+        for phase in self.phases:
+            if not set(phase["depends_on"]).issubset(finished):
+                continue
+            index = self.actor_indices[phase["entities"]["object"]]
+            actor = (env.block1, env.block2)[index]
+            position = actor.get_pose().p
+            template = phase["template"]
+            arm = self.arms[index]
+            if template == "approach":
+                tcp = getattr(env.robot, f"get_{arm}_tcp_pose")()
+                contact = self._hand_contacts(actor, contacts)
+                self.approached[index] |= bool(contact or np.linalg.norm(tcp[:3] - position) < 0.10)
+                done = self.approached[index]
+            elif template == "grasp":
+                gripper = getattr(env.robot, f"get_{arm}_gripper_val")()
+                # An empty close leaves the grasp stage pending.
+                self.held[index] |= bool(gripper < 0.8 and self._hand_contacts(actor, contacts))
+                done = self.held[index]
+            elif template == "move":
+                target_xy = env.block1.get_pose().p[:2] if index else self.center_xy
+                self.arrived[index] |= bool(np.linalg.norm(position[:2] - target_xy) < 0.035)
+                done = self.arrived[index]
+            elif template == "place":
+                done = env.check_success() if index else red_placed
+            else:
+                raise ValueError(f"No live stacking predicate for graph phase {phase['name']!r}")
+            if not done:
+                return phase
+            finished.add(phase["name"])
+        return self.phases[-1]

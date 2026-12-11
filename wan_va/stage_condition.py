@@ -1,16 +1,10 @@
-"""Shared stage vocabulary and UMT5 pooling for the RobotWin experiment."""
+"""UMT5 stage pooling and numeric-ID compatibility for old adapters."""
 
-STACK_STAGE_TEXTS = (
+LEGACY_STACK_STAGE_TEXTS = (
     "Pick up the red block.",
     "Place the red block at the center.",
     "Pick up the green block.",
     "Place the green block on the red block.",
-)
-STACK_STAGE_COMPLETION = (
-    "The red block is lifted in a closed gripper.",
-    "The red block is released and rests at the center.",
-    "The green block is lifted in a closed gripper.",
-    "The green block is released on top of the red block.",
 )
 
 

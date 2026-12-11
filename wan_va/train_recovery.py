@@ -150,6 +150,8 @@ class RecoveryLatentLeRobotDataset(MultiLatentLeRobotDataset):
         super().__init__(config=config)
         stage_cache = getattr(config, "recovery_stage_cache", None)
         self.stages = torch.load(stage_cache, map_location="cpu", weights_only=True) if stage_cache else None
+        self.isolated_root = (Path(stage_cache).with_suffix(".latents")
+                              if self.stages and self.stages.get("isolated_vae") else None)
         if self.stages is not None and Path(self.stages["dataset"]) != Path(config.dataset_path).resolve():
             raise ValueError("Recovery stage cache was generated for a different dataset")
         self._frame_loss_masks = {}
@@ -222,6 +224,8 @@ class RecoveryLatentLeRobotDataset(MultiLatentLeRobotDataset):
         start_frame = int(meta["start_frame"])
         end_frame = int(meta["end_frame"])
 
+        if self.isolated_root is not None:
+            return self._isolated_sample(dataset_id, dataset, episode_index, start_frame, end_frame)
         data = dataset._get_range_latent_data(start_frame, end_frame, episode_index)
         frame_ids = data[f"{dataset.used_video_keys[0]}.frame_ids"]
         global_start = dataset._get_global_idx(episode_index, start_frame)
@@ -262,6 +266,68 @@ class RecoveryLatentLeRobotDataset(MultiLatentLeRobotDataset):
             output["stage_ids"] = stage_ids
             output["stage_emb"] = self.stages["embeddings"][stage_ids]
         return output
+
+
+    def _isolated_sample(self, dataset_id, dataset, episode_index, start, end):
+        index = self.stages["episodes"][episode_index]
+        artifact = torch.load(self.isolated_root / f"episode_{episode_index:06d}.pt",
+                              map_location="cpu", weights_only=True)
+        segments = index["stage_config"]
+        if artifact["segments"] != segments or segments[0]["start_frame"] != start or segments[-1]["end_frame"] != end:
+            raise ValueError(f"Isolated stage cache does not match episode {episode_index}")
+
+        chunk = dataset.meta.get_episode_chunk(episode_index)
+        head = dataset.used_video_keys[0]
+        legacy_dir = Path(dataset.latent_path) / f"chunk-{chunk:03d}" / head
+        text = torch.load(legacy_dir / f"episode_{episode_index:06d}_{start}_{end}.pth",
+                          map_location="cpu", weights_only=False)["text_emb"]
+        if torch.rand(()).item() < dataset.cfg_prob:
+            text = dataset.empty_emb
+
+        # Reconstruct the entire episode before converting poses to the
+        # original shared reference, then restore its individual stages.
+        raw = torch.cat(artifact["actions"])
+        if len(raw) != end - start:
+            raise ValueError(f"Isolated actions do not cover episode {episode_index}")
+        relative = torch.as_tensor(dataset._relative_action(raw))
+        frame_loss = torch.from_numpy(self._frame_loss_masks[(dataset_id, episode_index)])
+        actions, valid, supervise, predict_video, blocks, text_ids = [], [], [], [], [], []
+        for block, (segment, latent, text_id) in enumerate(zip(
+                segments, artifact["latents"], index["text_ids"], strict=True)):
+            begin, finish = segment["start_frame"], segment["end_frame"]
+            steps = finish - begin
+            frames = latent.shape[1]
+            if frames != 1 + (steps + 15) // 16:
+                raise ValueError(f"Isolated stage has invalid action/video alignment: {segment}")
+            tail = frames * 16 - 16 - steps
+            actions.append(F.pad(relative[begin-start:finish-start], (0, 0, 16, tail)))
+            valid.append(F.pad(torch.ones(steps, dtype=torch.bool), (16, tail)))
+            labels = frame_loss[begin:finish]
+            supervise.append(F.pad(labels, (16, tail)))
+            # The first video latent is a real observation used to seed
+            # the VAE. A cell with masked failure actions stays in context.
+            padded = F.pad(labels, (0, tail), value=True).reshape(-1, 16)
+            predict_video.extend([False, *padded.all(dim=1).tolist()])
+            blocks.extend([block] * frames)
+            text_ids.extend([text_id] * frames)
+
+        valid = torch.cat(valid)
+        frames = len(blocks)
+        action, action_mask = dataset._normalize_actions(
+            torch.cat(actions).numpy(),
+            valid[:, None].expand(-1, relative.shape[1]).numpy(), frames)
+        action_loss = action_mask & torch.cat(supervise).reshape(1, frames, 16, 1)
+        return {
+            "text_emb": text,
+            "latents": torch.cat(artifact["latents"], dim=1),
+            "actions": action,
+            "actions_mask": action_mask,
+            "action_loss_mask": action_loss,
+            "action_valid_steps": valid.reshape(frames, 16),
+            "latent_loss_mask": torch.tensor(predict_video, dtype=torch.bool)[None, :, None, None],
+            "stage_ids": torch.tensor(blocks),
+            "stage_emb": self.stages["embeddings"][torch.tensor(text_ids)],
+        }
 
 
 class Trainer:
@@ -311,7 +377,9 @@ class Trainer:
         )
 
         if getattr(config, "recovery_stage_cache", None):
-            self.transformer.enable_stage_condition()
+            stage_cache = torch.load(config.recovery_stage_cache, map_location="cpu", weights_only=True)
+            self.transformer.enable_stage_condition(
+                independent_projection=True, isolated_vae=bool(stage_cache.get("isolated_vae")))
 
         logger.info("Setting up activation checkpointing ...")
         apply_ac(self.transformer)
@@ -565,6 +633,8 @@ class Trainer:
         if "stage_ids" in batch_dict:
             input_dict["stage_ids"] = batch_dict["stage_ids"]
             input_dict["stage_emb"] = batch_dict["stage_emb"]
+            if "action_valid_steps" in batch_dict:
+                input_dict["action_valid_steps"] = batch_dict["action_valid_steps"]
         return input_dict
 
     def convert_input_format(self, input_dict):

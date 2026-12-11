@@ -104,6 +104,7 @@ class FlexAttnFunc(nn.Module):
         video_context_frames=None,
         action_context_steps=None,
         stage_ids=None,
+        action_valid_steps=None,
     ):
         torch._inductor.config.realize_opcount_threshold = 100
         B, _, L_F, L_H, L_W = latent_shape
@@ -171,6 +172,12 @@ class FlexAttnFunc(nn.Module):
             ]
         )
 
+        seq_ids = seq_ids.to(device)
+        if action_valid_steps is not None:
+            valid = action_valid_steps[:, :, :, None].expand(B, A_F, A_H, A_W).flatten().to(device)
+            token_valid = torch.cat([torch.ones_like(latent_seq_id, dtype=torch.bool, device=device)] * 2
+                                    + [valid] * 2)
+            seq_ids = seq_ids.masked_fill(~token_valid, -1)
         seq_ids = F.pad(seq_ids, (0, padded_length), value=-1)
         frame_ids = F.pad(frame_ids, (0, padded_length), value=-1)
         noise_ids = F.pad(noise_ids, (0, padded_length), value=-1)
@@ -979,12 +986,15 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                  rope_max_seq_len=1024,
                  pos_embed_seq_len=None,
                  attn_mode="torch",
-                 stage_condition=False):
+                 stage_condition=False,
+                 stage_projection=False,
+                 isolated_stage_vae=False):
         r"""
         TODO
         """
         super().__init__()
         self.patch_size = patch_size
+        self.stage_text_dim = text_dim
         self.num_attention_heads = num_attention_heads
         self.attention_head_dim = attention_head_dim
         inner_dim = num_attention_heads * attention_head_dim
@@ -995,7 +1005,8 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             inner_dim)
         self.action_embedder = nn.Linear(action_dim, inner_dim)
         if stage_condition:
-            self.enable_stage_condition()
+            self.enable_stage_condition(independent_projection=stage_projection,
+                                        isolated_vae=isolated_stage_vae)
         self.condition_embedder = WanTimeTextImageEmbedding(
             dim=inner_dim,
             time_freq_dim=freq_dim,
@@ -1070,22 +1081,36 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
         return temb, timestep_proj
 
-    def enable_stage_condition(self):
+    def enable_stage_condition(self, *, independent_projection=False, isolated_vae=False):
         if not hasattr(self, "stage_gate"):
             self.stage_gate = nn.Parameter(self.patch_embedding_mlp.weight.new_full((1,), 0.01))
-        self.register_to_config(stage_condition=True)
+        if independent_projection and not hasattr(self, "stage_projector"):
+            weight = self.patch_embedding_mlp.weight
+            self.stage_projector = nn.Linear(
+                self.stage_text_dim, self.patch_embedding_mlp.out_features,
+                bias=False, device=weight.device, dtype=weight.dtype)
+        self.register_to_config(
+            stage_condition=True, stage_projection=hasattr(self, "stage_projector"),
+            isolated_stage_vae=isolated_vae)
+
 
     def _add_stage_embedding(self, hidden, stage_emb, latent):
         gate = getattr(self, "stage_gate", None)
+        stage_projection = getattr(self, "stage_projector", None)
         if stage_emb is None:
-            # Keep the gate in the graph on unlabelled clean microbatches.
-            return hidden if gate is None or not self.training else hidden + gate.to(hidden) * 0
+            if gate is None or not self.training:
+                return hidden
+            # Preserve accumulated gradients across clean/recovery microbatches.
+            zero = gate.to(hidden) * 0
+            if stage_projection is not None:
+                zero = zero + stage_projection.weight[0, 0].to(hidden) * 0
+            return hidden + zero
         if gate is None:
             raise ValueError("Stage embeddings require a stage-enabled transformer")
         batch, _, frames, height, width = latent.shape
         if self.patch_size[0] != 1 or stage_emb.shape[:2] != (batch, frames):
             raise ValueError("Stage embeddings must align with video latent frames")
-        projection = self.condition_embedder.text_embedder
+        projection = stage_projection if stage_projection is not None else self.condition_embedder.text_embedder
         stage = projection(stage_emb.to(hidden))
         patches = (height // self.patch_size[1]) * (width // self.patch_size[2])
         hidden = hidden.unflatten(1, (frames, patches))
@@ -1170,6 +1195,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                                video_context_frames=input_dict.get('video_context_frames'),
                                action_context_steps=input_dict.get('action_context_steps'),
                                stage_ids=input_dict.get('stage_ids'),
+                               action_valid_steps=input_dict.get('action_valid_steps'),
                                )
 
         for block in self.blocks:
