@@ -11,7 +11,7 @@ va_robotwin_cfg.policy_pretrained_model_name_or_path = "/home/jiaxin/src/lingbot
 va_robotwin_cfg.idm_pretrained_model_name_or_path = "/home/jiaxin/src/lingbot-va/robotwin_model_idm"
 
 va_robotwin_cfg.attn_window = 72
-va_robotwin_cfg.frame_chunk_size = 4
+va_robotwin_cfg.frame_chunk_size = 2
 va_robotwin_cfg.env_type = 'robotwin_tshape'
 
 va_robotwin_cfg.height = 256

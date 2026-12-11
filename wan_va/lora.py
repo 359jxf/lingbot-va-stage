@@ -16,6 +16,7 @@ from .distributed.util import _materialize_dtensor
 
 
 CHECKPOINT_WRAPPER_SEGMENT = "._checkpoint_wrapped_module"
+STAGE_RESIDUAL_WEIGHTS = {"stage_residual.down.weight", "stage_residual.up.weight"}
 
 
 def canonical_parameter_name(name: str) -> str:
@@ -114,14 +115,6 @@ def inject_lora(
             f"LoRA target regex matched no linear modules: {target_modules!r}. "
             f"Example linear module names: {linear_examples}"
         )
-    bypassed = [name for name, _ in matches if name.endswith(".to_out.0")]
-    if bypassed:
-        raise ValueError(
-            "LingBot-VA directly reads to_out[0].weight in some attention paths, "
-            "so wrapping to_out.0 would silently bypass LoRA. Target to_q/to_k/to_v instead. "
-            f"Unsupported matches: {bypassed[:10]}"
-        )
-
     model.requires_grad_(False)
     for name, module in matches:
         parent_name, _, child_name = name.rpartition(".")
@@ -143,8 +136,9 @@ def mark_only_lora_trainable(model: nn.Module, *, train_stage_gate: bool = False
         raise RuntimeError("no LoRALinear modules found after model setup")
     if train_stage_gate:
         model.stage_gate.requires_grad_(True)
-        if hasattr(model, "stage_projector"):
-            model.stage_projector.requires_grad_(True)
+        model.condition_embedder.text_embedder.requires_grad_(False)
+        if hasattr(model, "stage_residual"):
+            model.stage_residual.requires_grad_(True)
 
 
 def trainable_parameter_counts(model: nn.Module) -> tuple[int, int]:
@@ -159,7 +153,7 @@ def gather_lora_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
     for name, parameter in model.named_parameters():
         canonical_name = canonical_parameter_name(name)
         if not (canonical_name.endswith((".lora_A", ".lora_B"))
-                or (canonical_name in {"stage_gate", "stage_projector.weight"} and parameter.requires_grad)):
+                or (canonical_name in STAGE_RESIDUAL_WEIGHTS | {"stage_gate"} and parameter.requires_grad)):
             continue
         if isinstance(parameter, DTensor):
             value = _materialize_dtensor(parameter)
@@ -186,10 +180,14 @@ def load_lora_adapter(model: nn.Module, adapter_dir: str | Path) -> dict:
     if config.get("stage_condition"):
         if "stage_gate" not in tensors:
             raise KeyError("stage-conditioned adapter is missing stage_gate")
-        independent = bool(config.get("stage_projection"))
-        if independent and "stage_projector.weight" not in tensors:
-            raise KeyError("stage-conditioned adapter is missing stage_projector.weight")
-        model.enable_stage_condition(independent_projection=independent,
+        if config.get("stage_projection"):
+            raise ValueError("An independent stage projector adapter cannot load as a stage residual adapter")
+        residual_rank = int(config.get("stage_residual_rank", 0))
+        if residual_rank:
+            missing_residual = STAGE_RESIDUAL_WEIGHTS - tensors.keys()
+            if missing_residual:
+                raise KeyError(f"stage-conditioned adapter is missing {sorted(missing_residual)}")
+        model.enable_stage_condition(residual_rank=residual_rank,
                                      isolated_vae=bool(config.get("isolated_stage_vae")))
     parameters = {
         canonical_parameter_name(name): parameter

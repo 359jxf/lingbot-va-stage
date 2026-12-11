@@ -548,6 +548,12 @@ class WanAttention(torch.nn.Module):
     def restore_cache(self, cache_name, slots):
         self.attn_caches[cache_name]['mask'][slots] = False
 
+    def _project_output_contribution(self, value):
+        """Project one attention contribution using the same weights as forward."""
+        projection = self.to_out[0]
+        result = projection(value.to(projection.weight.dtype)).float()
+        return result if projection.bias is None else result - projection.bias.float()
+
     def forward(
         self,
         q,
@@ -615,10 +621,7 @@ class WanAttention(torch.nn.Module):
                 'bhqk,bkhd->bqhd', attention[..., current_video_mask],
                 value[:, current_video_mask].float(),
             ).flatten(2)
-            removed_video_branch = F.linear(
-                video_pre_projection.to(self.to_out[0].weight.dtype),
-                self.to_out[0].weight, bias=None,
-            )
+            removed_video_branch = self._project_output_contribution(video_pre_projection)
             del scores, attention, video_pre_projection
         if self.visual_attn_spec is not None:
             if kv_cache is None or slots is None:
@@ -766,11 +769,7 @@ class WanAttention(torch.nn.Module):
                 video_pre_projection = torch.einsum(
                     'hqk,khd->qhd', absolute_attention, video_value
                 ).flatten(1)
-                projected_video = self.to_out[0](
-                    video_pre_projection.to(self.to_out[0].weight.dtype)
-                ).float()
-                if self.to_out[0].bias is not None:
-                    projected_video = projected_video - self.to_out[0].bias.float()
+                projected_video = self._project_output_contribution(video_pre_projection).float()
                 action_residual = self.visual_attn_residual[0].float()
                 action_gate = self.visual_attn_gate[0].float()
                 if projected_video.shape != action_residual.shape:
@@ -987,7 +986,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                  pos_embed_seq_len=None,
                  attn_mode="torch",
                  stage_condition=False,
-                 stage_projection=False,
+                 stage_residual_rank=0,
                  isolated_stage_vae=False):
         r"""
         TODO
@@ -1005,7 +1004,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
             inner_dim)
         self.action_embedder = nn.Linear(action_dim, inner_dim)
         if stage_condition:
-            self.enable_stage_condition(independent_projection=stage_projection,
+            self.enable_stage_condition(residual_rank=stage_residual_rank,
                                         isolated_vae=isolated_stage_vae)
         self.condition_embedder = WanTimeTextImageEmbedding(
             dim=inner_dim,
@@ -1081,37 +1080,48 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         timestep_proj = timestep_proj.unflatten(2, (6, -1))  # B L 6 C
         return temb, timestep_proj
 
-    def enable_stage_condition(self, *, independent_projection=False, isolated_vae=False):
+    def enable_stage_condition(self, *, residual_rank=0, isolated_vae=False):
+        if residual_rank < 0:
+            raise ValueError("Stage residual rank must be non-negative")
+        weight = self.patch_embedding_mlp.weight
         if not hasattr(self, "stage_gate"):
-            self.stage_gate = nn.Parameter(self.patch_embedding_mlp.weight.new_full((1,), 0.01))
-        if independent_projection and not hasattr(self, "stage_projector"):
-            weight = self.patch_embedding_mlp.weight
-            self.stage_projector = nn.Linear(
-                self.stage_text_dim, self.patch_embedding_mlp.out_features,
-                bias=False, device=weight.device, dtype=weight.dtype)
-        self.register_to_config(
-            stage_condition=True, stage_projection=hasattr(self, "stage_projector"),
-            isolated_stage_vae=isolated_vae)
+            self.stage_gate = nn.Parameter(weight.new_full((1,), 0.01))
+        if residual_rank and not hasattr(self, "stage_residual"):
+            options = dict(bias=False, device=weight.device, dtype=weight.dtype)
+            self.stage_residual = nn.ModuleDict({
+                "down": nn.Linear(self.stage_text_dim, residual_rank, **options),
+                "up": nn.Linear(residual_rank, self.patch_embedding_mlp.out_features, **options),
+            })
+            nn.init.zeros_(self.stage_residual["up"].weight)
+        residual = getattr(self, "stage_residual", None)
+        actual_rank = residual["down"].out_features if residual is not None else 0
+        if residual_rank and residual_rank != actual_rank:
+            raise ValueError(f"Stage residual rank is already {actual_rank}, requested {residual_rank}")
+        self.register_to_config(stage_condition=True, stage_residual_rank=actual_rank,
+                                isolated_stage_vae=isolated_vae)
 
 
     def _add_stage_embedding(self, hidden, stage_emb, latent):
         gate = getattr(self, "stage_gate", None)
-        stage_projection = getattr(self, "stage_projector", None)
+        residual = getattr(self, "stage_residual", None)
         if stage_emb is None:
             if gate is None or not self.training:
                 return hidden
             # Preserve accumulated gradients across clean/recovery microbatches.
             zero = gate.to(hidden) * 0
-            if stage_projection is not None:
-                zero = zero + stage_projection.weight[0, 0].to(hidden) * 0
+            if residual is not None:
+                for layer in residual.values():
+                    zero = zero + layer.weight[0, 0].to(hidden) * 0
             return hidden + zero
         if gate is None:
             raise ValueError("Stage embeddings require a stage-enabled transformer")
         batch, _, frames, height, width = latent.shape
         if self.patch_size[0] != 1 or stage_emb.shape[:2] != (batch, frames):
             raise ValueError("Stage embeddings must align with video latent frames")
-        projection = stage_projection if stage_projection is not None else self.condition_embedder.text_embedder
-        stage = projection(stage_emb.to(hidden))
+        stage_input = stage_emb.to(hidden)
+        stage = self.condition_embedder.text_embedder(stage_input)
+        if residual is not None:
+            stage = stage + residual["up"](residual["down"](stage_input))
         patches = (height // self.patch_size[1]) * (width // self.patch_size[2])
         hidden = hidden.unflatten(1, (frames, patches))
         return (hidden + gate.to(hidden) * stage[:, :, None, :]).flatten(1, 2)

@@ -22,12 +22,19 @@ RECOVERY_RATIO=${RECOVERY_RATIO:-"0.5"}
 #           DATA_MODE=mixed RECOVERY_RATIO=0.5 bash script/run_va_posttrain_recovery_lora.sh
 DATA_MODE=${DATA_MODE:-"mixed"}
 MIXTURE_SEED=${MIXTURE_SEED:-"42"}
-LORA_RANK=${LORA_RANK:-"64"}
-LORA_ALPHA=${LORA_ALPHA:-"64"}
-LORA_DROPOUT=${LORA_DROPOUT:-"0.05"}
-LORA_TARGET_MODULES=${LORA_TARGET_MODULES:-'blocks\.\d+\.(attn[12]\.to_[qkv]|ffn\.net\.(0\.proj|2))|action_embedder|action_proj_out'}
-
 extra_args=()
+if [ -n "${LORA_RANK:-}" ]; then
+    extra_args+=(--lora-rank "$LORA_RANK")
+fi
+if [ -n "${LORA_ALPHA:-}" ]; then
+    extra_args+=(--lora-alpha "$LORA_ALPHA")
+fi
+if [ -n "${LORA_DROPOUT:-}" ]; then
+    extra_args+=(--lora-dropout "$LORA_DROPOUT")
+fi
+if [ -n "${LORA_TARGET_MODULES:-}" ]; then
+    extra_args+=(--lora-target-modules "$LORA_TARGET_MODULES")
+fi
 if [ -n "${RECOVERY_STAGE_CACHE:-}" ]; then
     extra_args+=(--recovery-stage-cache "$RECOVERY_STAGE_CACHE")
 fi
@@ -64,8 +71,4 @@ python -m torch.distributed.run \
     --recovery-dataset-path "${RECOVERY_DATASET_PATH}" \
     --recovery-ratio "${RECOVERY_RATIO}" \
     --mixture-seed "${MIXTURE_SEED}" \
-    --lora-rank "${LORA_RANK}" \
-    --lora-alpha "${LORA_ALPHA}" \
-    --lora-dropout "${LORA_DROPOUT}" \
-    --lora-target-modules "${LORA_TARGET_MODULES}" \
     "${extra_args[@]}"

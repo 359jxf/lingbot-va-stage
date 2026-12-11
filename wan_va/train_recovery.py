@@ -379,7 +379,8 @@ class Trainer:
         if getattr(config, "recovery_stage_cache", None):
             stage_cache = torch.load(config.recovery_stage_cache, map_location="cpu", weights_only=True)
             self.transformer.enable_stage_condition(
-                independent_projection=True, isolated_vae=bool(stage_cache.get("isolated_vae")))
+                residual_rank=self.transformer.config.get("stage_residual_rank") or 16,
+                isolated_vae=bool(stage_cache.get("isolated_vae")))
 
         logger.info("Setting up activation checkpointing ...")
         apply_ac(self.transformer)
@@ -395,6 +396,8 @@ class Trainer:
         )
         self.transformer.train()
         self.transformer.requires_grad_(True)
+        if getattr(config, "recovery_stage_cache", None):
+            self.transformer.condition_embedder.text_embedder.requires_grad_(False)
 
         # Optimizer
         self.optimizer = torch.optim.AdamW(
@@ -624,7 +627,7 @@ class Trainer:
         input_dict = {
             'latent_dict': latent_dict,
             'action_dict': action_dict,
-            'chunk_size': torch.randint(1, 5, (1,)).item(),
+            'chunk_size': torch.randint(1, getattr(self.config, 'frame_chunk_size', 4) + 1, (1,)).item(),
             'window_size': torch.randint(4, 65, (1,)).item(),
             'context_frames': context_frames,
             'video_context_frames': video_context,
@@ -910,7 +913,7 @@ class Trainer:
 
                 if self.config.rank == 0:
                     total_norm = losses['total_norm']
-                    progress_bar.n += self.gradient_accumulation_steps
+                    progress_bar.update(1)
                     progress_bar.set_postfix({
                         'latent_loss': f'{latent_loss_show:.4f}',
                         'action_loss': f'{action_loss_show:.4f}',
